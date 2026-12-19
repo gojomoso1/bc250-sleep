@@ -39,9 +39,25 @@ for w in /sys/bus/usb/devices/*/power/wakeup; do
 	echo enabled > "$w" 2> /dev/null
 done
 
-# The image needs a swap device. At this point the system's own swap is off: take a zram device.
+# The image needs a swap device, and it must be memory: a zram device with no disk behind it. At this point
+# the system's own swap is normally off. One that is still on is taken only if it is such a device; a
+# partition of a disk never is (the image would be written to it, and a system set up to resume from that
+# partition would read it at the next start).
+in_memory() {
+	local b
+	case "$1" in /dev/zram[0-9]*) ;; *) return 1 ;; esac
+	[ -d "/sys/block/${1#/dev/}" ] || return 1
+	b=$(cat "/sys/block/${1#/dev/}/backing_dev" 2> /dev/null)
+	[ -z "$b" ] || [ "$b" = none ]
+}
 ZRAM=""
-SWAP=$(awk 'NR > 1 && $2 == "partition" { print $1; exit }' /proc/swaps)
+SWAP=""
+for s in $(awk 'NR > 1 && $2 == "partition" { print $1 }' /proc/swaps); do
+	if in_memory "$s"; then
+		SWAP=$s
+		break
+	fi
+done
 if [ -z "$SWAP" ]; then
 	modprobe zram 2> /dev/null
 	ZRAM=$(zramctl --find --size 2G 2>> "$LOG") || { log "no zram device: plain power-off"; exit 0; }
