@@ -67,7 +67,10 @@ if [ -z "$SET" ]; then
 		END { if (n == 1) print found }' "$T/dis.txt")
 fi
 [ -n "$SET" ] || exit 1
-# The same byte tested against 0 earlier in the function.
-grep -q "cmpb *\$0x0,$SET(%r" "$T/dis.txt" || exit 1
+# The same byte tested against 0 before it is first set to 1: the order the driver has (test, start, set).
+awk -v s="$SET" '
+	/cmpb +\$0x0,/ && index($0, "," s "(%r") { tested = 1 }
+	/movb +\$0x1,/ && index($0, "," s "(%r") { ok = tested; exit }
+	END { exit !ok }' "$T/dis.txt" || exit 1
 mkdir -p /run/bc250-sleep 2> /dev/null && echo "$SET" > "$CACHE" 2> /dev/null
 echo "$SET"
