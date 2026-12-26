@@ -45,28 +45,43 @@ for off, val in changes:
     print('setvar: 0x%03x: 0x%02x -> 0x%02x  %s' % (off, data[off], val, NAMES.get(off, '')))
     data[off] = val
 
-def is_immutable(path):
+def is_immutable(path, strict=False):
     r = subprocess.run(['lsattr', '-d', path], text=True, capture_output=True, check=False)
     if r.returncode != 0 or not r.stdout.strip():
+        if strict:
+            raise RuntimeError('lsattr failed on %s' % path)
         return False
     return 'i' in r.stdout.strip().split()[0]
 
 
 # The kernel marks firmware variables immutable; one write call must carry the whole variable.
-was_immutable = is_immutable(PATH)
-if was_immutable:
-    if subprocess.run(['chattr', '-i', PATH], check=False).returncode != 0:
-        sys.exit('setvar: chattr -i failed')
-fd = None
-restore_ok = True
 try:
-    fd = os.open(PATH, os.O_WRONLY)
-    os.write(fd, bytes(attrs) + bytes(data))
-finally:
-    if fd is not None:
-        os.close(fd)
+    was_immutable = is_immutable(PATH, strict=True)
+except RuntimeError as e:
+    sys.exit('setvar: %s' % e)
+
+restore_ok = True
+did_clear = False
+try:
     if was_immutable:
-        if subprocess.run(['chattr', '+i', PATH], check=False).returncode != 0 or not is_immutable(PATH):
+        if subprocess.run(['chattr', '-i', PATH], check=False).returncode != 0:
+            sys.exit('setvar: chattr -i failed')
+        did_clear = True
+    fd = None
+    try:
+        fd = os.open(PATH, os.O_WRONLY)
+        written = os.write(fd, bytes(attrs) + bytes(data))
+        if written != len(attrs) + len(data):
+            raise OSError('short write (%d of %d bytes)' % (written, len(attrs) + len(data)))
+    finally:
+        if fd is not None:
+            os.close(fd)
+finally:
+    if did_clear:
+        try:
+            if subprocess.run(['chattr', '+i', PATH], check=False).returncode != 0 or not is_immutable(PATH):
+                restore_ok = False
+        except Exception:
             restore_ok = False
 after = open(PATH, 'rb').read()[4:]
 ok = all(after[off] == val for off, val in changes) and len(after) == len(data)

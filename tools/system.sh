@@ -416,9 +416,29 @@ for p in files:
             continue
         m = re.match(r'^acpi_table_dir\s*=\s*(.+)$', line)
         if m:
-            val = m.group(1).split("#", 1)[0].strip().strip('"\'').rstrip("/")
+            raw_val = m.group(1).strip()
+            if raw_val.startswith(('"', "'")):
+                q = raw_val[0]
+                end = raw_val.find(q, 1)
+                if end == -1:
+                    sys.stderr.write(f"unterminated quote in acpi_table_dir: {raw_val}\n")
+                    raise SystemExit(2)
+                tail = raw_val[end + 1:].strip()
+                if tail and not tail.startswith("#"):
+                    sys.stderr.write(f"unsupported acpi_table_dir syntax: {raw_val}\n")
+                    raise SystemExit(2)
+                val = raw_val[1:end].rstrip("/")
+            else:
+                raw_val = re.split(r'\s+#', raw_val, 1)[0].strip()
+                if any(c.isspace() for c in raw_val):
+                    sys.stderr.write(f"unsupported acpi_table_dir syntax: {raw_val}\n")
+                    raise SystemExit(2)
+                val = raw_val.rstrip("/")
             table_dir = val or None
 if override and table_dir:
+    if not table_dir.startswith("/") or any(c in table_dir for c in ("$", "`", "\\", "\n", "\r")):
+        sys.stderr.write(f"unsupported acpi_table_dir value: {table_dir}\n")
+        raise SystemExit(2)
     print(table_dir)
 PY
 }
@@ -447,6 +467,8 @@ if not target:
     raise SystemExit(1)
 print("true" if pending is not None else "false")
 print("true" if target.get("regenerate-initramfs") else "false")
+print(target.get("container-image-reference") or target.get("origin") or "")
+print(target.get("base-checksum") or target.get("checksum") or "")
 for a in (target.get("initramfs-args") or []):
     print(a)
 PY
@@ -463,7 +485,8 @@ sys_initramfs_update() {
 		;;
 	dracut)
 		if [ "$SYS" = ostree ]; then
-			local avail_mb info had_pending="false" regen="false" a
+			local avail_mb info had_pending="false" regen="false" orig_origin="" orig_base="" orig_kargs="" a
+			local existing_ext="" ext_rc=0 try new_info new_pending new_regen new_origin new_base new_kargs="" rc=0
 			local -a args=()
 			avail_mb=$(df -BM --output=avail /boot 2> /dev/null | tail -n1 | tr -dc '0-9')
 			if [ "${1:-}" != remove ] && [ -n "$avail_mb" ] && [ "$avail_mb" -lt 300 ]; then
@@ -475,26 +498,59 @@ sys_initramfs_update() {
 			fi
 			had_pending=$(printf '%s\n' "$info" | sed -n '1p')
 			regen=$(printf '%s\n' "$info" | sed -n '2p')
+			orig_origin=$(printf '%s\n' "$info" | sed -n '3p')
+			orig_base=$(printf '%s\n' "$info" | sed -n '4p')
+			orig_kargs=$(rpm-ostree kargs 2> /dev/null || true)
 			while IFS= read -r a; do
 				[ -n "$a" ] && args+=("--arg=$a")
-			done < <(printf '%s\n' "$info" | tail -n +3)
+			done < <(printf '%s\n' "$info" | tail -n +5)
 			if [ "$regen" = true ]; then
-				if [ "${1:-}" = remove ] && [ -e "$STATE_DIR/initramfs-enabled" ]; then
-					rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 && rm -f "$STATE_DIR/initramfs-enabled"
-				elif [ "$had_pending" = true ]; then
+				existing_ext=$(sys_dracut_existing_acpi_dir 2> /dev/null) || ext_rc=$?
+				if [ "$had_pending" = true ]; then
+					if [ "${1:-}" = remove ] && [ -e "$STATE_DIR/initramfs-enabled" ] && [ "${#args[@]}" -eq 0 ] && [ "$ext_rc" -eq 0 ] && [ -z "$existing_ext" ]; then
+						rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 && rm -f "$STATE_DIR/initramfs-enabled"
+						return $?
+					fi
 					echo "a pending rpm-ostree deployment already exists: reboot before updating initramfs"
 					return 1
-				else
-					# Pre-existing regenerate-initramfs on booted deployment (e.g. SSDT-CST.aml): toggle to rebuild now,
-					# preserving --arg; rollback pending deployment via cleanup -p if --enable fails.
-					rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 || return 1
-					if ! rpm-ostree initramfs --enable ${args[@]+"${args[@]}"} >> "${LOG:-/dev/null}" 2>&1; then
-						rpm-ostree cleanup -p >> "${LOG:-/dev/null}" 2>&1 || true
+				fi
+				if [ "${1:-}" = remove ] && [ -e "$STATE_DIR/initramfs-enabled" ] && [ "${#args[@]}" -eq 0 ] && [ "$ext_rc" -eq 0 ] && [ -z "$existing_ext" ]; then
+					rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1 && rm -f "$STATE_DIR/initramfs-enabled"
+					return $?
+				fi
+				# Preserve pre-existing regenerate-initramfs (e.g. SSDT-CST.aml) or user args: toggle to rebuild now.
+				# Preserve any pending deployment on --enable failure rather than deleting a potentially competing one.
+				local prev_trap
+				prev_trap=$(trap -p INT TERM HUP)
+				trap '' INT TERM HUP
+				if ! rpm-ostree initramfs --disable >> "${LOG:-/dev/null}" 2>&1; then
+					eval "${prev_trap:-trap - INT TERM HUP}"
+					return 1
+				fi
+				rc=1
+				for try in 1 2 3; do
+					if rpm-ostree initramfs --enable ${args[@]+"${args[@]}"} >> "${LOG:-/dev/null}" 2>&1; then
+						rc=0
+						break
+					fi
+					sleep 2
+				done
+				if [ "$rc" -ne 0 ]; then
+					echo "warning: initramfs --enable failed; pending deployment preserved — run 'sudo rpm-ostree cleanup -p && sudo rpm-ostree initramfs --enable${args[*]:+ ${args[*]}}' manually" >&2
+					eval "${prev_trap:-trap - INT TERM HUP}"
+					return 1
+				fi
+				if [ "${1:-}" = remove ] && [ -e "$STATE_DIR/initramfs-enabled" ]; then
+					if ! rm -f "$STATE_DIR/initramfs-enabled"; then
+						eval "${prev_trap:-trap - INT TERM HUP}"
 						return 1
 					fi
 				fi
+				eval "${prev_trap:-trap - INT TERM HUP}"
 			elif [ "${1:-}" != remove ]; then
 				rpm-ostree initramfs --enable >> "${LOG:-/dev/null}" 2>&1 && touch "$STATE_DIR/initramfs-enabled"
+			else
+				rm -f "$STATE_DIR/initramfs-enabled"
 			fi
 		else
 			dracut -f --regenerate-all >> "${LOG:-/dev/null}" 2>&1
@@ -503,18 +559,54 @@ sys_initramfs_update() {
 	esac
 }
 
-# The table configured for the boot (in the archive, or with the initramfs generator).
+# Returns 0 if bc250-sleep ACPI files exist on disk, 1 if confirmed absent, 2 if inspection failed.
+sys_acpi_files_present() {
+	case "$(sys_acpi_method)" in
+	steamos)
+		[ -e "$ACPI_BOOT" ] || return 1
+		[ -r /etc/bc250-sleep/acpi-archive.py ] && [ -r "$ACPI_BOOT" ] && [ -r "$ACPI_SRC" ] || return 2
+		local err="" rc=0
+		err=$(python3 /etc/bc250-sleep/acpi-archive.py has "$ACPI_BOOT" "$ACPI_SRC" 2>&1) || rc=$?
+		[ "$rc" -eq 0 ] && return 0
+		[ "$rc" -eq 1 ] && [ -z "$err" ] && return 1
+		return 2
+		;;
+	mkinitcpio)
+		{ [ -f "$ACPI_MKINITCPIO" ] || [ -f "$ACPI_MKINITCPIO_CONF" ]; } && return 0 || return 1
+		;;
+	dracut)
+		local existing
+		existing=$(sys_dracut_existing_acpi_dir 2> /dev/null) || return 2
+		if [ -n "$existing" ] && [ -f "$existing/bc250-sleep-SSDT-S3.aml" ]; then
+			return 0
+		fi
+		if [ -f "$ACPI_DRACUT_DIR/SSDT-S3.aml" ] || [ -f "$ACPI_DRACUT_CONF" ] || [ -e "$STATE_DIR/initramfs-enabled" ]; then
+			return 0
+		fi
+		return 1
+		;;
+	none) return 1 ;;
+	*) return 2 ;;
+	esac
+}
+
+# Returns 0 if S3 table is configured AND active for next boot, 1 if absent, 2 if inspection failed.
 sys_acpi_configured() {
 	case "$(sys_acpi_method)" in
 	steamos) [ -e "$ACPI_BOOT" ] && python3 /etc/bc250-sleep/acpi-archive.py has "$ACPI_BOOT" "$ACPI_SRC" ;;
 	mkinitcpio) [ -f "$ACPI_MKINITCPIO" ] && [ -f "$ACPI_MKINITCPIO_CONF" ] ;;
 	dracut)
-		local existing
-		existing=$(sys_dracut_existing_acpi_dir || true)
+		local existing info regen
+		existing=$(sys_dracut_existing_acpi_dir 2> /dev/null) || return 2
 		if [ -n "$existing" ]; then
-			[ -f "$existing/bc250-sleep-SSDT-S3.aml" ]
+			[ -f "$existing/bc250-sleep-SSDT-S3.aml" ] || return 1
 		else
-			[ -f "$ACPI_DRACUT_DIR/SSDT-S3.aml" ] && [ -f "$ACPI_DRACUT_CONF" ]
+			[ -f "$ACPI_DRACUT_DIR/SSDT-S3.aml" ] && [ -f "$ACPI_DRACUT_CONF" ] || return 1
+		fi
+		if [ "$SYS" = ostree ]; then
+			info=$(sys_ostree_regen_info 2> /dev/null) || return 2
+			regen=$(printf '%s\n' "$info" | sed -n '2p')
+			[ "$regen" = true ] || return 1
 		fi
 		;;
 	*) return 1 ;;
@@ -592,9 +684,15 @@ sys_acpi() {
 				return 1
 			fi
 		fi
-		existing=$(sys_dracut_existing_acpi_dir || true)
+		if ! existing=$(sys_dracut_existing_acpi_dir); then
+			echo "could not inspect existing dracut ACPI configuration"
+			return 1
+		fi
 		if [ "$1" = add ] && [ -z "$existing" ]; then
-			conflict=$(sys_dracut_later_conflict || true)
+			if ! conflict=$(sys_dracut_later_conflict); then
+				echo "could not inspect dracut drop-in conflicts"
+				return 1
+			fi
 			if [ -n "$conflict" ]; then
 				echo "later dracut snippet $conflict overrides acpi_override/acpi_table_dir after bc250-sleep.conf"
 				return 1
@@ -640,8 +738,12 @@ sys_acpi() {
 				fi
 			fi
 		else
-			[ -z "$existing" ] || rm -f "$existing/bc250-sleep-SSDT-S3.aml"
-			rm -f "$ACPI_DRACUT_CONF" "$ACPI_DRACUT_DIR/SSDT-S3.aml"
+			if [ -n "$existing" ] && ! rm -f "$existing/bc250-sleep-SSDT-S3.aml"; then
+				sys_dracut_restore_bak || true; echo "could not remove S3 table"; return 1
+			fi
+			if ! rm -f "$ACPI_DRACUT_CONF" "$ACPI_DRACUT_DIR/SSDT-S3.aml"; then
+				sys_dracut_restore_bak || true; echo "could not remove dracut ACPI configuration"; return 1
+			fi
 		fi
 		if ! sys_initramfs_update "$1"; then
 			sys_dracut_restore_bak || true
