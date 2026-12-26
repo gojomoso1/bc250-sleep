@@ -634,7 +634,10 @@ sys_acpi() {
 				if ! install -D -m 644 "$ACPI_SRC" "$ACPI_DRACUT_DIR/SSDT-S3.aml"; then
 					sys_dracut_restore_bak || true; echo "could not install S3 table"; return 1
 				fi
-				printf '# bc250-sleep: the S3 table in the early initramfs\nacpi_override="yes"\nacpi_table_dir="%s"\n' "$ACPI_DRACUT_DIR" > "$ACPI_DRACUT_CONF"
+				if ! mkdir -p "$ACPI_DRACUT_CONF_DIR" ||
+					! printf '# bc250-sleep: the S3 table in the early initramfs\nacpi_override="yes"\nacpi_table_dir="%s"\n' "$ACPI_DRACUT_DIR" > "$ACPI_DRACUT_CONF"; then
+					sys_dracut_restore_bak || true; echo "could not write dracut configuration"; return 1
+				fi
 			fi
 		else
 			[ -z "$existing" ] || rm -f "$existing/bc250-sleep-SSDT-S3.aml"

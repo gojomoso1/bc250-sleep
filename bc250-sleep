@@ -277,6 +277,7 @@ no_sleep() {
 }
 exec 9> "$RUN/lock"
 flock -n 9 || { log "a sleep is already under way"; exit 1; }
+trap watchdog_restore EXIT
 
 # Processes that hold the card open, apart from the init system and the login manager, which hand its
 # device files to the session.
@@ -366,17 +367,38 @@ driver_kept() {
 # Coordinate with systemd when it holds /dev/watchdog (e.g. RuntimeWatchdogUSec=30s on Bazzite).
 PRIOR_WD_USEC=""
 watchdog_raise() {
-	local cur
-	[ -e "${BC250_WATCHDOG_DEV:-/dev/watchdog}" ] && command -v busctl > /dev/null 2>&1 || return 0
+	local wd_sys cur verify hw_to
+	wd_sys=${BC250_WATCHDOG_SYSFS:-/sys/class/watchdog/watchdog0}
+	[ -e "${BC250_WATCHDOG_DEV:-/dev/watchdog}" ] || return 0
+	if [ -r "$wd_sys/state" ] && [ "$(cat "$wd_sys/state" 2> /dev/null)" != active ]; then
+		return 0
+	fi
+	command -v busctl > /dev/null 2>&1 || { log "watchdog active but busctl missing"; return 1; }
 	cur=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
 		org.freedesktop.systemd1.Manager RuntimeWatchdogUSec 2> /dev/null | awk '{print $2}')
-	case "$cur" in '' | *[!0-9]*) return 0 ;; esac
-	if [ "$cur" -gt 0 ] && [ "$cur" -lt 240000000 ]; then
-		if busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-			org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t 240000000 2>> "$LOG"; then
-			PRIOR_WD_USEC=$cur
-			log "raised systemd RuntimeWatchdogUSec $cur -> 240000000"
+	case "$cur" in '' | *[!0-9]*) log "unreadable systemd RuntimeWatchdogUSec: '$cur'"; return 1 ;; esac
+	if [ "$cur" = 0 ] || [ "$cur" = 18446744073709551615 ]; then
+		hw_to=$(cat "$wd_sys/timeout" 2> /dev/null || echo 0)
+		case "$hw_to" in '' | *[!0-9]*) hw_to=0 ;; esac
+		[ "$hw_to" -ge 240 ] && return 0
+		log "watchdog0 active (${hw_to}s) with RuntimeWatchdogUSec=$cur"
+		return 1
+	fi
+	if [ "${#cur}" -lt 10 ] && [ "$cur" -lt 240000000 ]; then
+		busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+			org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t 240000000 2>> "$LOG" || {
+			log "failed to raise systemd RuntimeWatchdogUSec from $cur"
+			return 1
+		}
+		PRIOR_WD_USEC=$cur
+		verify=$(busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+			org.freedesktop.systemd1.Manager RuntimeWatchdogUSec 2> /dev/null | awk '{print $2}')
+		case "$verify" in '' | *[!0-9]*) verify=0 ;; esac
+		if [ "$verify" = 18446744073709551615 ] || { [ "${#verify}" -lt 10 ] && [ "$verify" -lt 240000000 ]; }; then
+			log "systemd RuntimeWatchdogUSec readback '$verify' < 240000000"
+			return 1
 		fi
+		log "raised systemd RuntimeWatchdogUSec $cur -> 240000000"
 	fi
 }
 watchdog_restore() {
@@ -414,6 +436,7 @@ hibernate_sleep() {
 	local t0 t1 rc alarm size
 	t0=$(date +%s)
 	log "== hibernation requested, threads $(cat /sys/devices/system/cpu/online), $(awk '/^MemAvailable|^Cached:|^AnonPages/ { printf "%s %d MiB ", $1, $2 / 1024 }' /proc/meminfo)"
+	watchdog_raise || { log "could not raise active watchdog timeout before hibernation"; return 1; }
 	# The picture goes first: the image takes most of a minute to write, with a still frame on the screen.
 	screen_sleep 1 || log "the screen was not switched off"
 	usb_wake
@@ -423,6 +446,7 @@ hibernate_sleep() {
 	# shellcheck disable=SC2086
 	if ! insmod "$DIR/src/bc250_pm.ko" $HIB_MODULE_ARGS 2>> "$LOG"; then
 		log "the helper module did not load for the hibernation"
+		watchdog_restore
 		load_module
 		screen_sleep 0
 		return 1
@@ -451,6 +475,7 @@ hibernate_sleep() {
 	sync
 	SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=0 /usr/lib/systemd/systemd-sleep hibernate >> "$LOG" 2>&1
 	rc=$?
+	watchdog_restore
 	[ -z "$size" ] || echo "$size" > /sys/power/image_size 2> /dev/null
 
 	# ---- back from the image, or never left ----
@@ -505,6 +530,7 @@ load_module || no_sleep "the helper module does not load"
 KEEP=0
 driver_kept && KEEP=1
 log "== sleep requested ($([ "$KEEP" = 1 ] && echo 'the driver stays on the card' || echo 'the old way')), threads $(cat /sys/devices/system/cpu/online)"
+watchdog_raise || no_sleep "could not raise active watchdog timeout before S3"
 T0=$(date +%s)
 STOPPED=""
 STOPPED_KEEP=""
@@ -567,6 +593,8 @@ else
 	if systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null; then
 		if ! systemctl stop cyan-skillfish-governor-smu.service 2>> "$LOG" ||
 			systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null; then
+			systemctl is-active -q cyan-skillfish-governor-smu.service 2> /dev/null ||
+				systemctl start --no-block cyan-skillfish-governor-smu.service 2>> "$LOG"
 			no_sleep "could not stop cyan-skillfish-governor-smu.service before S3"
 		fi
 		STOPPED_KEEP="cyan-skillfish-governor-smu.service"
@@ -575,7 +603,6 @@ fi
 
 # 4. What may wake the board.
 usb_wake
-watchdog_raise
 
 # 5. Devices resumed one by one, and the HPET not used as a clock (it reads all ones after a sleep here).
 PM_ASYNC=$(cat /sys/power/pm_async)
@@ -628,7 +655,11 @@ watchdog_restore
 
 if [ "$KEEP" = 1 ]; then
 	if [ -n "$STOPPED_KEEP" ]; then
-		systemctl start $STOPPED_KEEP 2>> "$LOG" && sleep 1
+		if ! { systemctl start $STOPPED_KEEP 2>> "$LOG" && sleep 1 &&
+		       systemctl is-active -q "$STOPPED_KEEP" 2> /dev/null; }; then
+			log "could not restart $STOPPED_KEEP after S3"
+			STATUS=1
+		fi
 	fi
 	kick
 	restart_units
