@@ -107,7 +107,19 @@ mode() {
 }
 
 load_module() {
-	grep -q '^bc250_pm ' /proc/modules && return 0
+	if grep -q '^bc250_pm ' /proc/modules; then
+		local p_fch p_gpe p_rwdt want_rwdt=1
+		p_fch=$(cat "$PARAM/fch" 2> /dev/null || echo "")
+		p_gpe=$(cat "$PARAM/gpe" 2> /dev/null || echo "")
+		p_rwdt=$(cat "$PARAM/rwdt" 2> /dev/null || echo "")
+		if [ -e "${BC250_WATCHDOG_DEV:-/dev/watchdog}" ] && [ "$p_rwdt" != 240 ]; then
+			want_rwdt=0
+		fi
+		if { [ "$p_fch" = Y ] || [ "$p_fch" = 1 ]; } && [ "$p_gpe" = 11 ] && [ "$want_rwdt" = 1 ]; then
+			return 0
+		fi
+		rmmod bc250_pm 2>> "$LOG" || { log "bc250_pm loaded with unexpected parameters (fch='$p_fch', gpe='$p_gpe', rwdt='$p_rwdt') and could not unload"; return 1; }
+	fi
 	# shellcheck disable=SC2086
 	insmod "$DIR/src/bc250_pm.ko" $MODULE_ARGS 2>> "$LOG" && return 0
 	# A kernel update leaves a module built for the old kernel behind. Built here with what is installed;
@@ -527,8 +539,8 @@ hibernate_sleep() {
 	usb_wake
 	# After a start from the image the HPET may read all ones; taken for the clock, it stops the time.
 	echo hpet > /sys/devices/system/clocksource/clocksource0/unbind_clocksource 2> /dev/null
-	rmmod bc250_pm 2>> "$LOG"
 	ABORT_RESTORE_HIB_MOD=1
+	rmmod bc250_pm 2>> "$LOG"
 	# shellcheck disable=SC2086
 	if ! insmod "$DIR/src/bc250_pm.ko" $HIB_MODULE_ARGS 2>> "$LOG"; then
 		log "the helper module did not load for the hibernation"
@@ -786,8 +798,12 @@ if [ "$KEEP" = 1 ]; then
 	log "done: the driver stayed on the card, session $(systemctl is-active $DM), threads $(cat /sys/devices/system/cpu/online)"
 	exit "$STATUS"
 fi
+trap '' INT TERM HUP
 bring_back
 ABORT_RESTORE_KEEP0=0
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 # SteamOS answers display sessions that keep ending by setting Steam back to its first start: the login is
 # then gone from the registry, and the copy taken before the sleep goes back with Steam stopped.

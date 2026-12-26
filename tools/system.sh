@@ -43,8 +43,10 @@ sys_rw() {
 	fi
 }
 sys_ro() {
-	[ -z "$RO" ] || steamos-readonly enable >> "${LOG:-/dev/null}" 2>&1
+	local rc=0
+	[ -z "$RO" ] || steamos-readonly enable >> "${LOG:-/dev/null}" 2>&1 || rc=$?
 	RO=""
+	return $rc
 }
 
 # --- the kernel's build files and a compiler ------------------------------------------------------------
@@ -429,7 +431,7 @@ for p in files:
                     raise SystemExit(2)
                 val = raw_val[1:end].rstrip("/")
             else:
-                raw_val = re.split(r'\s+#', raw_val, 1)[0].strip()
+                raw_val = re.split(r'\s+#', raw_val, maxsplit=1)[0].strip()
                 if any(c.isspace() for c in raw_val):
                     sys.stderr.write(f"unsupported acpi_table_dir syntax: {raw_val}\n")
                     raise SystemExit(2)
@@ -485,8 +487,8 @@ sys_initramfs_update() {
 		;;
 	dracut)
 		if [ "$SYS" = ostree ]; then
-			local avail_mb info had_pending="false" regen="false" orig_origin="" orig_base="" orig_kargs="" a
-			local existing_ext="" ext_rc=0 try new_info new_pending new_regen new_origin new_base new_kargs="" rc=0
+			local avail_mb info had_pending="false" regen="false" a
+			local existing_ext="" ext_rc=0 rc=0
 			local -a args=()
 			avail_mb=$(df -BM --output=avail /boot 2> /dev/null | tail -n1 | tr -dc '0-9')
 			if [ "${1:-}" != remove ] && [ -n "$avail_mb" ] && [ "$avail_mb" -lt 300 ]; then
@@ -498,9 +500,6 @@ sys_initramfs_update() {
 			fi
 			had_pending=$(printf '%s\n' "$info" | sed -n '1p')
 			regen=$(printf '%s\n' "$info" | sed -n '2p')
-			orig_origin=$(printf '%s\n' "$info" | sed -n '3p')
-			orig_base=$(printf '%s\n' "$info" | sed -n '4p')
-			orig_kargs=$(rpm-ostree kargs 2> /dev/null || true)
 			while IFS= read -r a; do
 				[ -n "$a" ] && args+=("--arg=$a")
 			done < <(printf '%s\n' "$info" | tail -n +5)
@@ -528,7 +527,7 @@ sys_initramfs_update() {
 					return 1
 				fi
 				rc=1
-				for try in 1 2 3; do
+				for _ in 1 2 3; do
 					if rpm-ostree initramfs --enable ${args[@]+"${args[@]}"} >> "${LOG:-/dev/null}" 2>&1; then
 						rc=0
 						break
@@ -564,12 +563,11 @@ sys_acpi_files_present() {
 	case "$(sys_acpi_method)" in
 	steamos)
 		[ -e "$ACPI_BOOT" ] || return 1
-		[ -r /etc/bc250-sleep/acpi-archive.py ] && [ -r "$ACPI_BOOT" ] && [ -r "$ACPI_SRC" ] || return 2
-		local err="" rc=0
-		err=$(python3 /etc/bc250-sleep/acpi-archive.py has "$ACPI_BOOT" "$ACPI_SRC" 2>&1) || rc=$?
-		[ "$rc" -eq 0 ] && return 0
-		[ "$rc" -eq 1 ] && [ -z "$err" ] && return 1
-		return 2
+		[ -r /etc/bc250-sleep/acpi-archive.py ] && [ -r "$ACPI_BOOT" ] || return 2
+		local out="" rc=0
+		out=$(python3 /etc/bc250-sleep/acpi-archive.py list "$ACPI_BOOT" 2>&1) || rc=$?
+		[ "$rc" -eq 0 ] || return 2
+		printf '%s\n' "$out" | grep -q '^kernel/firmware/acpi/SSDT-S3\.aml (' && return 0 || return 1
 		;;
 	mkinitcpio)
 		{ [ -f "$ACPI_MKINITCPIO" ] || [ -f "$ACPI_MKINITCPIO_CONF" ]; } && return 0 || return 1
@@ -619,28 +617,40 @@ ACPI_BOOT=/boot/acpi_override.cpio
 ACPI_MASTER=/var/lib/bc250-acpi-fix/acpi_override.cpio
 ACPI_GRUBCFG=/etc/default/grub.d/bc250-sleep-acpi.cfg
 sys_acpi_steamos() {
-	local work rc=0
-	work=$(mktemp -d)
-	[ -e "$ACPI_BOOT" ] && cp -f "$ACPI_BOOT" "$work/archive"
+	local work rc=0 rw_done=0
+	work=$(mktemp -d) || return 1
+	if [ -e "$ACPI_BOOT" ] && ! cp -f "$ACPI_BOOT" "$work/archive"; then
+		rm -f "$work/archive"; rmdir "$work"; echo "the ACPI archive could not be read"; return 1
+	fi
 	if [ "$1" = add ]; then
 		python3 /etc/bc250-sleep/acpi-archive.py add "$work/archive" /etc/bc250-sleep/SSDT-S3.aml >> "${LOG:-/dev/null}" 2>&1 || rc=1
-		if [ "$rc" = 0 ] && [ ! -e "$ACPI_BOOT" ] && ! grep -qs 'acpi_override.cpio' /etc/default/grub /etc/default/grub.d/*.cfg; then
-			echo 'GRUB_EARLY_INITRD_LINUX_CUSTOM="${GRUB_EARLY_INITRD_LINUX_CUSTOM:-} acpi_override.cpio"' > "$ACPI_GRUBCFG"
-		fi
 	else
 		python3 /etc/bc250-sleep/acpi-archive.py remove "$work/archive" SSDT-S3.aml >> "${LOG:-/dev/null}" 2>&1 || rc=1
 	fi
 	if [ "$rc" = 0 ]; then
-		[ -e "$ACPI_MASTER" ] && cp -f "$work/archive" "$ACPI_MASTER"
-		sys_rw
-		cp -f "$work/archive" "$ACPI_BOOT.new"
-		mv -f "$ACPI_BOOT.new" "$ACPI_BOOT"
-		sync
-		[ -e "$ACPI_GRUBCFG" ] && sys_grub_update
-		sys_ro
-	else
-		echo "the ACPI archive could not be written"
+		if [ -e "$ACPI_MASTER" ] && ! cp -f "$work/archive" "$ACPI_MASTER"; then
+			rc=1
+		elif ! sys_rw; then
+			rc=1
+		else
+			rw_done=1
+			if ! cp -f "$work/archive" "$ACPI_BOOT.new" || ! mv -f "$ACPI_BOOT.new" "$ACPI_BOOT"; then
+				rm -f "$ACPI_BOOT.new"
+				rc=1
+			else
+				sync
+				if [ "$1" = add ] && ! grep -qs 'acpi_override.cpio' /etc/default/grub /etc/default/grub.d/*.cfg; then
+					printf '%s\n' 'GRUB_EARLY_INITRD_LINUX_CUSTOM="${GRUB_EARLY_INITRD_LINUX_CUSTOM:-} acpi_override.cpio"' > "$ACPI_GRUBCFG" || rc=1
+				fi
+				if [ "$rc" = 0 ] && [ -e "$ACPI_GRUBCFG" ]; then
+					sys_grub_update || rc=1
+				fi
+			fi
+			sys_ro || rc=1
+		fi
 	fi
+	[ "$rc" = 0 ] || echo "the ACPI archive could not be written"
+	[ "$rw_done" = 0 ] || rm -f "$ACPI_BOOT.new"
 	rm -f "$work/archive"
 	rmdir "$work"
 	return $rc
