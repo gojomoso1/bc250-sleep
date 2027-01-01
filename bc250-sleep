@@ -410,13 +410,6 @@ image_fits() {
 	return 1
 }
 
-# The module says Y when the graphics buffers stay where they are. Kernels before 6.17 never move them.
-buffers_stay() {
-	[ "$(cat "$PARAM/noswapout" 2> /dev/null)" = Y ] && return 0
-	grep -qw ttm_device_prepare_hibernation /proc/kallsyms
-	[ $? = 1 ]	# read and not found
-}
-
 # The hibernation. Returns 0 after a round trip, 1 when the board never left (the caller then takes the S3
 # sleep). The image is written by systemd's own helper, which also leaves the note for the next start
 # about where the image is.
@@ -433,13 +426,6 @@ hibernate_sleep() {
 	# shellcheck disable=SC2086
 	if ! insmod "$DIR/src/bc250_pm.ko" $HIB_MODULE_ARGS 2>> "$LOG"; then
 		log "the helper module did not load for the hibernation"
-		load_module
-		screen_sleep 0
-		return 1
-	fi
-	if ! buffers_stay; then
-		log "the graphics buffers would be moved, which loses the session: no hibernation"
-		rmmod bc250_pm 2>> "$LOG"
 		load_module
 		screen_sleep 0
 		return 1

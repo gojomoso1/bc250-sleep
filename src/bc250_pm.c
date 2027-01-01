@@ -244,21 +244,27 @@ static noinline __used int skip_test_target(void)
 static struct kprobe skip_test = { .symbol_name = "skip_test_target", .pre_handler = skip_pre };
 static struct kprobe skip_swapout = { .symbol_name = "ttm_device_prepare_hibernation", .pre_handler = skip_pre };
 
-static void noswapout_init(void)
+/* An error here keeps the module from loading: without the probe a hibernation would lose the session. */
+static int noswapout_init(void)
 {
 	int (*volatile target)(void) = skip_test_target;	/* the compiler must not know the result */
 	int ret = register_kprobe(&skip_test);
 
 	if (!ret) {
-		ret = target();
+		ret = target() ? -EOPNOTSUPP : 0;
 		unregister_kprobe(&skip_test);
 	}
-	if (!ret)
+	if (!ret) {
 		ret = register_kprobe(&skip_swapout);
-	/* Kernels before 6.17 do not have the function: nothing to do. */
+		if (ret == -ENOENT) {
+			/* Kernels before 6.17 do not have the function: nothing to skip. */
+			noswapout = false;
+			return 0;
+		}
+	}
 	if (ret)
-		pr_info("bc250_pm: noswapout: not in use: %d\n", ret);
-	noswapout = !ret;
+		pr_err("bc250_pm: noswapout: the probe does not work here: %d\n", ret);
+	return ret;
 }
 
 static void (*set_prepare_sleep)(int (*func)(u8 sleep_state, u32 pm1a_ctrl, u32 pm1b_ctrl));
@@ -365,8 +371,15 @@ static int __init bc250_pm_init(void)
 		return -ENOENT;
 	if (rwdt)
 		wdt_regs = ioremap(WDT_REGS, 8);
-	if (noswapout)
-		noswapout_init();
+	if (noswapout) {
+		int ret = noswapout_init();
+
+		if (ret) {
+			if (wdt_regs)
+				iounmap(wdt_regs);
+			return ret;
+		}
+	}
 	if (fch)
 		smi_b0 = ioremap(FCH_SMI_B0, 1);
 	register_syscore(&bc250_pm_syscore);
